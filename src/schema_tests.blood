@@ -1,0 +1,44 @@
+namespace schema_tests
+
+test "schema names are closed against injection" {
+    assert schema.deployment_id("sgd42")? == 42
+    for bad in ["sgd", "sgd0", "sgd01", "public", "sgd1; drop", "sgd1\"", "sgd1234567890"] {
+        assert (try schema.deployment_id(bad)).is_err()
+    }
+}
+
+test "poi2 rows use COPY escaping and int4range bounds" {
+    let out = ""
+    let digest: Vec<u8> = [0xab, 0x01]
+    schema.poi_row(mut out, 1, 5, .Some(8), digest.view_of(), "ethereum/base")
+    schema.poi_row(mut out, 2, 8, .None, digest.view_of(), "ethereum/base")
+    assert out == "1\t[5,8)\t\\\\xab01\tethereum/base\n2\t[8,)\t\\\\xab01\tethereum/base\n"
+}
+
+fn sample(index: u64) -> str {
+    let tx = "22".repeat(32)
+    let word = "${"00".repeat(12)}${"11".repeat(20)}"
+    let value = "${"00".repeat(31)}05"
+    let topic = abi.TRANSFER_TOPIC0
+    let contract = "11".repeat(20)
+    "{\"blockNumber\":\"0x9\",\"logIndex\":\"0x$index\",\"blockTimestamp\":\"0x64\",\"address\":\"0x$contract\",\"transactionHash\":\"0x$tx\",\"data\":\"0x$value\",\"topics\":[\"0x$topic\",\"0x$word\",\"0x$word\"]}"
+}
+
+test "a block becomes COPY rows with graph-node vids" {
+    let json = std.bytes.of_str("[${sample(0)},${sample(1)}]")
+    let logs: Vec<rpc_parse.Log> = Vec.new()
+    rpc_parse.logs(json.view_of(), 9, 9, mut logs)?
+    let ix = schema.Indexer.new("ethereum/base")
+    let rows = ""
+    let poi_rows = ""
+    ix.block(logs.view_of(), .None, mut rows, mut poi_rows)?
+    ix.close(mut poi_rows)
+    let lines = rows.lines()
+    assert lines.len() == 2
+    // (9 << 32) + 100
+    assert lines[0].starts_with("38654705764\t9\t\\\\x2222")
+    assert lines[1].starts_with("38654705765\t9\t")
+    assert lines[0].contains("\t5\t9\t100\t")
+    assert poi_rows.starts_with("1\t[9,)\t")
+    assert ix.entity_count() == 3
+}

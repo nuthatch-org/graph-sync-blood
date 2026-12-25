@@ -1,0 +1,26 @@
+namespace rpc_parse_tests
+
+test "quantities and params" {
+    assert rpc_parse.quantity("0x1a")? == 26
+    assert rpc_parse.format_quantity(0) == "0x0"
+    assert (try rpc_parse.quantity("26")).is_err()
+    assert (try rpc_parse.quantity("0x11111111111111111")).is_err()
+}
+
+test "node errors are classified" {
+    let body = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"query returned more than 10000 results\"}}")
+    assert (try rpc_parse.envelope(body.view_of())) is .Err(.RangeLimit)
+}
+
+test "removed and malformed logs are refused" {
+    for text in ["[{\"removed\":true}]", "{}", "[{}]", "nonsense"] {
+        let raw = std.bytes.of_str(text)
+        let logs: Vec<rpc_parse.Log> = Vec.new()
+        assert (try rpc_parse.logs(raw.view_of(), 0, 10, mut logs)).is_err()
+    }
+}
+
+test "range limit reported only in error.data" {
+    let body = std.bytes.of_str("{\"id\":1,\"error\":{\"code\":-32602,\"message\":\"invalid params\",\"data\":\"Query returned more than 20000 results.\"}}")
+    assert (try rpc_parse.envelope(body.view_of())) is .Err(.RangeLimit)
+}
