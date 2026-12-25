@@ -1,0 +1,132 @@
+/// Interprets the same PoI script as oracle/src/main.rs, so parity is a text diff.
+namespace script
+
+@derive(Copy)
+pub enum Error {
+    Bad { line: u64 },
+}
+
+priv struct Open {
+    name: str
+    stream: poi.BlockStream
+}
+
+priv fn hex_of(s: str, line: u64) -> Vec<u8> fails { Error } {
+    try { rpc_parse.hex_bytes(s, 1_048_576)? } catch { rpc_parse.Error.Node { .. } => fail Error.Bad { line }, _ => fail Error.Bad { line } }
+}
+
+/// Little endian magnitude of a decimal string.
+priv fn magnitude(digits: str, line: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { fail Error.Bad { line } }
+        let carry: u64 = (c - '0').to_u64()
+        for byte in mut out {
+            let cur = byte.to_u64() * 10 + carry
+            byte = cur.to_u8()
+            carry = cur >> 8
+        }
+        while carry > 0 {
+            out.push(carry.to_u8())
+            carry = carry >> 8
+        }
+    }
+    out
+}
+
+priv fn parse_value(spec: str, line: u64) -> poi.Value fails { Error } {
+    if spec.len() < 2 { fail Error.Bad { line } }
+    let text: str = spec[2..spec.len()].clone()
+    let negative = text.starts_with("-")
+    let digits: str = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let tag = spec.byte(0)
+    if tag == 'b' { return poi.Value.Bytes { v: hex_of(text, line)? } }
+    if tag == 's' { return poi.Value.Str { v: text } }
+    if tag == 'n' { return poi.Value.Null }
+    if tag == 't' { return poi.Value.Bool { v: text == "1" } }
+    if tag == 'i' { return poi.Value.BigInt { negative, le: magnitude(digits, line)? } }
+    if tag == 'I' {
+        let n = std.num.parse_i64(text) ?? 0
+        return poi.Value.Int { v: n }
+    }
+    fail Error.Bad { line }
+}
+
+priv fn open_index(mut open: Vec<Open>, name: str, block: u64, secret: [u8; 192]) -> u64 {
+    for i in 0..open.len() {
+        if open[i].name == name { return i }
+    }
+    open.push(Open { name: name.clone(), stream: poi.BlockStream.new(block, secret) })
+    open.len() - 1
+}
+
+pub fn run(text: str) -> str fails { Error } {
+    let secret = hash.secret()
+    let out = ""
+    let r#region = ""
+    let block: u64 = 0
+    let open: Vec<Open> = Vec.new()
+    let db: Map<str, Vec<u8>> = Map.new()
+    let lines = text.lines()
+    for n in 0..lines.len() {
+        let parts = lines[n].split(" ")
+        if parts.is_empty() || parts[0].is_empty() || parts[0] == "#" { continue }
+        let cmd = parts[0].clone()
+        let need: u64 = if cmd == "region" || cmd == "block" { 2 } else if cmd == "remove" { 3 } else if cmd == "set" { 3 } else if cmd == "final" { 4 } else { 1 }
+        if parts.len() < need { fail Error.Bad { line: n } }
+        if cmd == "reset" {
+            db = Map.new()
+        } else if cmd == "region" {
+            r#region = parts[1].clone()
+        } else if cmd == "block" {
+            block = std.num.parse_u64(parts[1]) ?? 0
+            open = Vec.new()
+        } else if cmd == "handler" {
+            let i = open_index(mut open, r#region, block, secret)
+            open[i].stream.start_handler()
+        } else if cmd == "error" {
+            let i = open_index(mut open, r#region, block, secret)
+            open[i].stream.deterministic_error()
+        } else if cmd == "remove" {
+            let i = open_index(mut open, r#region, block, secret)
+            open[i].stream.remove_entity(parts[1], parts[2])
+        } else if cmd == "set" {
+            let fields: Vec<poi.Field> = Vec.new()
+            for k in 3..parts.len() {
+                let kv = parts[k].split("=")
+                if kv.len() != 2 { fail Error.Bad { line: n } }
+                fields.push(poi.Field { name: kv[0].clone(), value: parse_value(kv[1], n)? })
+            }
+            let i = open_index(mut open, r#region, block, secret)
+            open[i].stream.set_entity(parts[1], parts[2], fields.view_of())
+        } else if cmd == "end" {
+            let names: Vec<str> = Vec.new()
+            for i in 0..open.len() { names.push(open[i].name.clone()) }
+            names.sort()
+            for name in names {
+                let i = open_index(mut open, name, block, secret)
+                let previous = db.lookup(name) ?? Vec.new()
+                let next = open[i].stream.pause(previous.view_of())
+                let digest = std.enc.hex_str(next.view_of())
+                out.push("poi $block $name $digest\n")
+                db.insert(name.clone(), next)
+            }
+            open = Vec.new()
+        } else if cmd == "final" {
+            let regions: Vec<poi.Region> = Vec.new()
+            for name in db.keys_view() {
+                let digest = db.lookup(name) ?? Vec.new()
+                regions.push(poi.Region { name: name.clone(), digest })
+            }
+            let indexer: Vec<u8> = if parts[3] == "-" { Vec.new() } else { hex_of(parts[3], n)? }
+            let block_hash = hex_of(parts[2], n)?
+            let public = poi.public_poi(parts[1], block, block_hash.view_of(), indexer.view_of(), regions.view_of(), secret)
+            let shown = std.enc.hex_str(public)
+            out.push("public $shown\n")
+        } else {
+            fail Error.Bad { line: n }
+        }
+    }
+    out
+}

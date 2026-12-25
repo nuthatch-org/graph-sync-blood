@@ -1,0 +1,51 @@
+namespace abi_tests
+
+fn word(last: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..31u64 { out.push(0) }
+    out.push(last)
+    out
+}
+
+fn topics() -> Vec<Vec<u8>> fails { rpc_parse.Error } {
+    let t0 = rpc_parse.hex_bytes("0x${abi.TRANSFER_TOPIC0}", 32)?
+    let out: Vec<Vec<u8>> = Vec.new()
+    out.push(t0)
+    out.push(word(1))
+    out.push(word(2))
+    out
+}
+
+test "decodes a transfer and trims the value" {
+    let data = word(7)
+    let t = abi.decode_transfer(topics()?.view_of(), data.view_of())?
+    assert t.sender.len() == 20 && t.sender[19] == 1 && t.recipient[19] == 2
+    assert t.value_le.len() == 1 && t.value_le[0] == 7
+}
+
+test "rejects ERC-721 shape, short data and dirty addresses" {
+    let data = word(7)
+    let four = topics()?
+    four.push(word(3))
+    assert (try abi.decode_transfer(four.view_of(), data.view_of())).is_err()
+    assert (try abi.decode_transfer(topics()?.view_of(), data.view_of()[0..31])).is_err()
+    let dirty = topics()?
+    dirty[1][0] = 1
+    assert (try abi.decode_transfer(dirty.view_of(), data.view_of())).is_err()
+}
+
+test "decimal" {
+    let zero: Vec<u8> = Vec.new()
+    assert abi.decimal(zero.view_of()) == "0"
+    let v: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert abi.decimal(v.view_of()) == "18446744073709551616"
+}
+
+test "arbitrary input never traps" (seed: u64, mut t: std.Tape) {
+    let tp = topics()?
+    if t.draw<bool>() { tp[1][t.draw<u64>() % 32] = t.draw<u8>() }
+    let data: Vec<u8> = Vec.new()
+    for _ in 0..t.draw<u64>() % 80 { data.push(t.draw<u8>()) }
+    let r = try abi.decode_transfer(tp.view_of(), data.view_of())
+    assert data.len() == 32 || r.is_err()
+}

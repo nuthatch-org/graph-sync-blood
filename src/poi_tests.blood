@@ -1,0 +1,38 @@
+namespace poi_tests
+
+fn replay(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, script.Error } {
+    let text = std.sys.Fs.read_text("fixtures/vectors/$name.poi")?
+    let expected = std.sys.Fs.read_text("fixtures/vectors/$name.expected")?
+    assert script.run(text)? == expected
+}
+
+test "poi2 parity with graph-node, embedded vectors" {
+    let all = vectors.all()
+    assert all.len() >= 10
+    for v in all { assert script.run(v.script)? == v.expected }
+}
+
+test "poi2 parity: every xxh3 length class" { provide { std.sys.Host } { replay("v10_string_lengths")? } }
+
+test "poi2 parity: 150 block chain" { provide { std.sys.Host } { replay("v11_long_chain")? } }
+
+test "graph-node's own hardcoded PoI" {
+    let v = vectors.all()
+    assert v[1].expected.contains("8bb3373fb55e02bde3202bac0eeecf1bd9a676856a4dd6667bd809aceda41885")
+    assert script.run(v[1].script)? == v[1].expected
+}
+
+test "keccak256 of the Transfer signature is topic0" {
+    let sig = std.bytes.of_str("Transfer(address,address,uint256)")
+    assert std.enc.hex_str(hash.keccak256(sig.view_of())) == abi.TRANSFER_TOPIC0
+}
+
+test "a block with no writes leaves the digest unchanged" {
+    let secret = hash.secret()
+    let first = poi.BlockStream.new(1, secret)
+    first.remove_entity("t", "a")
+    let none: Vec<u8> = Vec.new()
+    let digest = first.pause(none.view_of())
+    let empty = poi.BlockStream.new(2, secret)
+    assert empty.pause(digest.view_of()) == digest
+}
