@@ -51,25 +51,29 @@ create table if not exists subgraphs.head (
 "
 }
 
-/// Built after the load.
+/// graph-node created the indexes of a handover target; only statistics are refreshed.
+pub fn analyze(ns: str) -> str { "analyze $ns.transfer;\nanalyze $ns.\"poi2$$\";\n" }
+
+/// Built after the load. Safe to run again: a resumed run can repeat its last chunk.
 pub fn indexes(ns: str) -> str {
-    let out = "alter table $ns.transfer add constraint transfer_id_key unique (id);
-create index transfer_block on $ns.transfer using btree (block$$);
-create index attr_0_0_transfer_id on $ns.transfer using btree (id);
+    let out = "alter table $ns.transfer drop constraint if exists transfer_id_key;
+alter table $ns.transfer add constraint transfer_id_key unique (id);
+create index if not exists transfer_block on $ns.transfer using btree (block$$);
+create index if not exists attr_0_0_transfer_id on $ns.transfer using btree (id);
 "
     let n: u64 = 1
     for column in ["from", "to"] {
-        out.push("create index attr_0_${n}_transfer_$column on $ns.transfer using btree (substring(\"$column\", 1, 64));\n")
+        out.push("create index if not exists attr_0_${n}_transfer_$column on $ns.transfer using btree (substring(\"$column\", 1, 64));\n")
         n += 1
     }
     for column in ["value", "block_number", "block_timestamp"] {
-        out.push("create index attr_0_${n}_transfer_$column on $ns.transfer using btree (\"$column\");\n")
+        out.push("create index if not exists attr_0_${n}_transfer_$column on $ns.transfer using btree (\"$column\");\n")
         n += 1
     }
-    out.push("create index attr_0_6_transfer_transaction_hash on $ns.transfer using btree (substring(transaction_hash, 1, 64));
-create index poi2$$_id_block_range_excl on $ns.\"poi2$$\" using gist (id, block_range);
-create index brin_poi2$$ on $ns.\"poi2$$\" using brin (lower(block_range), coalesce(upper(block_range), 2147483647), vid);
-create index poi2$$_block_range_closed on $ns.\"poi2$$\" (coalesce(upper(block_range), 2147483647)) where coalesce(upper(block_range), 2147483647) < 2147483647;
+    out.push("create index if not exists attr_0_6_transfer_transaction_hash on $ns.transfer using btree (substring(transaction_hash, 1, 64));
+create index if not exists poi2$$_id_block_range_excl on $ns.\"poi2$$\" using gist (id, block_range);
+create index if not exists brin_poi2$$ on $ns.\"poi2$$\" using brin (lower(block_range), coalesce(upper(block_range), 2147483647), vid);
+create index if not exists poi2$$_block_range_closed on $ns.\"poi2$$\" (coalesce(upper(block_range), 2147483647)) where coalesce(upper(block_range), 2147483647) < 2147483647;
 analyze $ns.transfer;
 analyze $ns.\"poi2$$\";
 ")
@@ -77,8 +81,7 @@ analyze $ns.\"poi2$$\";
 }
 
 /// A plain insert: an existing `id` belongs to another deployment and must abort the load.
-pub fn head_update(id: u64, block_number: u64, block_hash: [u8], entity_count: u64) -> str {
-    let hash = std.enc.hex_str(block_hash)
+pub fn head_update(id: u64, block_number: u64, hash: str, entity_count: u64) -> str {
     "insert into subgraphs.head (id, block_hash, block_number, entity_count)
 values ($id, '\\x$hash', $block_number, $entity_count);
 "
@@ -115,6 +118,7 @@ pub struct Indexer {
     pub r#region: str
     pub digest: Vec<u8> = []
     pub digest_block: u64 = 0
+    /// `vid` of the current `poi2$` version, 0 before the first.
     pub poi_vid: u64 = 0
     pub entities: u64 = 0
     secret: [u8; 192]
@@ -174,7 +178,18 @@ pub fn Indexer.block(mut ix: Indexer, logs: [rpc_parse.Log], header_time: Option
     }
     ix.digest = next
     ix.digest_block = number
-    ix.poi_vid += 1
+    // graph-node draws the PoI's vid from the block's sequence, after the handlers' entities.
+    ix.poi_vid = vid
+}
+
+/// Continues from the state after an earlier block.
+pub fn Indexer.restore(mut ix: Indexer, digest: [u8], digest_block: u64, poi_vid: u64, entities: u64) {
+    let copy: Vec<u8> = Vec.with_capacity(digest.len())
+    for i in 0..digest.len() { copy.push(digest[i]) }
+    ix.digest = copy
+    ix.digest_block = digest_block
+    ix.poi_vid = poi_vid
+    ix.entities = entities
 }
 
 /// The live `poi2$` row, once the last block is in.

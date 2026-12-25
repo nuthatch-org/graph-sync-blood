@@ -39,6 +39,6 @@ test "a block becomes COPY rows with graph-node vids" {
     assert lines[0].starts_with("38654705764\t9\t\\\\x2222")
     assert lines[1].starts_with("38654705765\t9\t")
     assert lines[0].contains("\t5\t9\t100\t")
-    assert poi_rows.starts_with("1\t[9,)\t")
+    assert poi_rows.starts_with("38654705766\t[9,)\t")
     assert ix.entity_count() == 3
 }

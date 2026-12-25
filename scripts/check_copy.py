@@ -18,5 +18,9 @@ ends = [r[1].split(",")[1].rstrip(")") for r in rows["poi2$"]]
 logs = len(json.load(open(fixture))["result"])
 assert got == want, "poi2$ digests differ from graph-node"
 assert ends == [str(b) for b, _ in want[1:]] + [""], "block_range chain is broken"
+per_block = {}
+for r in rows["transfer"]:
+    per_block[int(r[1])] = per_block.get(int(r[1]), 0) + 1
+assert [int(r[0]) for r in rows["poi2$"]] == [(b << 32) + 100 + per_block[b] for b, _ in want], "poi2$ vids"
 assert len(rows["transfer"]) == logs and all(len(r) == 9 for r in rows["transfer"]), "transfer rows"
 print(f"copy ok: {logs} transfer rows, {len(got)} poi2$ versions equal to graph-node's")
