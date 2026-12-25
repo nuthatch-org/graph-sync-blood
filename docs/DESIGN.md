@@ -8,6 +8,7 @@
 | `src/abi.blood` | none | bounded `Transfer` decoder, decimal |
 | `src/rpc_parse.blood` | none | request encoding, response parsing |
 | `src/schema.blood` | none | DDL, COPY rows, `subgraphs.head`, per-block mapping |
+| `src/checkpoint.blood` | none | resume state, per-chunk guard and head SQL |
 | `src/script.blood`, `src/vectors.blood` | none | parity interpreter and embedded vectors |
 | `src/rpc.blood`, `src/pg.blood`, `src/main.blood` | net, clock, fs, process | I/O edge |
 
@@ -64,7 +65,7 @@ and the region name at `root/0`, then write those 32 bytes at `root/0` of the ou
 
 ## Storage
 - `poi2$` is a mutable table (`store/postgres/src/relational.rs:310`, `relational/ddl.rs:89`):
-  `vid bigserial, block_range int4range, digest bytea, id text`; one version per block that has events.
+  `vid bigint` (a `bigserial` in a standalone load), `block_range int4range, digest bytea, id text`; one version per block that has events.
 - `transfer` is immutable: `block$`, and with specVersion >= 1.3.0
   `vid = (block << 32) + 100 + n` (`graph/src/components/store/entity_cache.rs`, `RESERVED_VIDS`).
 - `entity_count` is transfers plus one `Poi$` row.
@@ -74,9 +75,39 @@ and the region name at `root/0`, then write those 32 bytes at `root/0` of the ou
 ## Blood 0.0.22 notes
 - No XXH3 or Keccak in std: both are in `src/hash.blood`.
 - `region` is a reserved word (written `r#region`); `str` has no `+`; a `catch` arm cannot bind by error type.
-- The HTTP client refuses plain `http://`, so a local node needs TLS in front of it.
+- The HTTP client refuses plain `http://`, so a local node needs TLS in front of it. Offline tests use
+  `--logs <fixture>` instead.
 - No in-process peak RSS on macOS: `bench-decode` reads `/proc/self/status` and otherwise defers to `time`.
 - Dependencies need `blood pkg lock` before the first `check`; they land in `.blood/` inside the repo.
+
+## Checkpoint and resume
+The running PoI state is small: the 32-byte digest, the block it belongs to, the `poi2$` `vid` counter and
+the transfer count. `transfer.vid` is derived from the block, and an immutable Bytes-id entity carries no
+other counter. With `--checkpoint`, a chunk is committed as:
+
+1. write the file with `pending = (chunk end, its hash)`;
+2. one transaction: check `subgraphs.head` is at the last or the pending block and the `poi2$` row
+   `poi_vid` has the saved digest; delete that row and everything from `last + 1` on; `COPY`; move head;
+3. write the file with the new state.
+
+The live `poi2$` row is written by every chunk, so each commit is a complete deployment at its block. A
+crash between 2 and 3 redoes the chunk over its own rows. Any other head value (graph-node was started,
+another database) refuses the run. Not covered: two loaders on one database at once, and a reorg that
+removes blocks already committed (detected on resume, not repaired).
+
+## Handover
+graph-node owns the schema: the tool issues no DDL on a handover target, and loads with graph-node's own
+indexes in place (slower than building them afterwards, but their definitions stay graph-node's). What
+a fresh deployment needs to continue is only `subgraphs.head` (`block_number`, `block_hash`,
+`entity_count`) plus the rows. In graph-node b87b4c0 neither `transfer` nor `poi2$` has a `vid` sequence,
+so there is none to advance. `synced_at` and the health columns are left for graph-node to set.
+
+graph-node draws the `poi2$` `vid` from the block's sequence after the handlers' entities, so it is
+`(block << 32) + 100 + <entities in the block>`. Verified against graph-node's own rows (`verify.md`).
+
+Holding the deployment with an unused `node_id` (`server/json-rpc/src/handlers.rs`, `subgraph_deploy`)
+gets the exact schema without indexing a block. The precheck requires an unindexed head, empty tables,
+and the manifest's start block and contract.
 
 ## Mapping
 `id = transaction.hash.concatI32(logIndex)` (32 bytes, then 4 LE), as `bench/subgraph/src/mapping.ts`.

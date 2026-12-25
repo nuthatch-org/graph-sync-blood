@@ -9,6 +9,10 @@ changing the answer: the `poi2$` digests must be the ones graph-node would have 
 - Exit criteria: digest parity with graph-node's code; SQL that Postgres accepts; a turnkey
   head-to-head (`scripts/bench_vs_graph_node.sh`).
 
-## Not in M0
-Resume, reorgs, handover into a live graph-node deployment (`deployment_schemas`, manifest, dynamic
-sources), several entities or data sources, `eth_call`, legacy PoI.
+## M1
+- Checkpoint and resume, chunk by chunk.
+- Handover into a deployment graph-node created, which graph-node then continues.
+- Exit criteria: `scripts/verify_resume.sh` and `scripts/verify_handover.sh` pass.
+
+## Not yet
+Reorgs, dynamic sources, templates, grafts, several entities or data sources, `eth_call`, legacy PoI.
