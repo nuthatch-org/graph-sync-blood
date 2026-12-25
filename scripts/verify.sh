@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full local verification. No network and no database needed.
+# Full local verification. No network needed; the resume step uses docker when it is running.
 # The live oracle step runs when oracle/ can be built (graph-node at /tmp/graph-node-ref).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,7 +13,7 @@ step "2 blood test"; blood test
 step "3 blood lint"; blood lint >"$WORK/lint" 2>&1 || { cat "$WORK/lint"; exit 1; }; echo "ok (dependency advice suppressed)"
 
 step "4 pure modules declare no effects"
-for f in poi hash abi schema rpc_parse script vectors; do
+for f in poi hash abi schema rpc_parse script vectors checkpoint; do
   if grep -v '^[[:space:]]*//' "src/$f.blood" | grep -nw needs; then echo "src/$f.blood declares needs" >&2; exit 1; fi
 done
 echo ok
@@ -42,10 +42,18 @@ python3 -I scripts/gen_fixture.py 100000 50 >"$WORK/big.json"
 if /usr/bin/time -v true >/dev/null 2>&1; then T=-v; else T=-l; fi
 /usr/bin/time "$T" ./build/graph-sync-blood bench-decode --logs "$WORK/big.json" 2>&1 | grep -iE 'logs=|per_sec|maximum resident|real|elapsed'
 
-step "6 no em dashes, no AI attribution"
+step "6 interrupt and resume (throwaway Postgres in docker)"
+if docker info >/dev/null 2>&1; then
+  scripts/verify_resume.sh
+else
+  echo "SKIPPED: no docker daemon. Do not treat this run as verifying resume."
+  skipped=" (resume SKIPPED)"
+fi
+
+step "7 no em dashes, no AI attribution"
 dash=$(printf '\xe2\x80\x94')
 if git ls-files -co --exclude-standard -z | xargs -0 grep -l "$dash"; then echo "em dash found" >&2; exit 1; fi
 if git ls-files -co --exclude-standard -z | xargs -0 grep -IilE 'co-authored-by|generated with|anthropic|openai|codex' \
   | grep -vx scripts/verify.sh; then echo "attribution found" >&2; exit 1; fi
 echo ok
-printf '\nverify: all steps passed\n'
+printf '\nverify: all steps passed%s\n' "${skipped:-}"
