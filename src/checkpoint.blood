@@ -1,0 +1,203 @@
+/// Resume state and the SQL of one chunk commit.
+///
+/// Every chunk is one transaction that leaves a complete deployment at the chunk's last block, so a
+/// run can stop anywhere. Before the commit the file records the block it is about to reach
+/// (`pending`); after it, the state at that block. `subgraphs.head` must be at one of the two.
+namespace checkpoint
+
+const MAGIC: str = "graph-sync-blood-checkpoint 1"
+
+pub enum Error {
+    Bad { detail: str },
+}
+
+pub struct State {
+    pub ns: str
+    pub contract: str
+    pub r#region: str
+    pub from_block: u64
+    pub to_block: u64
+    pub handover: bool
+    pub last_block: u64
+    pub last_hash: str
+    pub digest: Vec<u8>
+    pub digest_block: u64
+    pub poi_vid: u64
+    pub entities: u64
+    pub pending_block: u64
+    pub pending_hash: str
+}
+
+/// Nothing committed yet: `last_block` is `from - 1` and the hashes are empty.
+pub fn State.fresh(ns: str, contract: str, r#region: str, from_block: u64, to_block: u64, handover: bool) -> State {
+    State {
+        ns: ns.clone(), contract: contract.clone(), r#region: r#region.clone(), from_block, to_block, handover,
+        last_block: from_block - 1, last_hash: "", digest: Vec.new(), digest_block: 0, poi_vid: 0, entities: 0,
+        pending_block: from_block - 1, pending_hash: "",
+    }
+}
+
+/// Transfers plus the `Poi$` entity.
+pub fn State.entity_count(s: State) -> u64 { if s.digest.is_empty() { 0 } else { s.entities + 1 } }
+
+pub fn encode(s: State) -> str {
+    let digest = std.enc.hex_str(s.digest.view_of())
+    let handover = if s.handover { "yes" } else { "no" }
+    "$MAGIC
+schema=${s.ns}
+contract=${s.contract}
+region=${s.r#region}
+from=${s.from_block}
+to=${s.to_block}
+handover=$handover
+last_block=${s.last_block}
+last_hash=${s.last_hash}
+digest=$digest
+digest_block=${s.digest_block}
+poi_vid=${s.poi_vid}
+entities=${s.entities}
+pending_block=${s.pending_block}
+pending_hash=${s.pending_hash}
+end
+"
+}
+
+priv fn text(m: Map<str, str>, key: str) -> str fails { Error } {
+    let .Some(v) = m.lookup(key) else { fail Error.Bad { detail: "missing $key" } }
+    v
+}
+
+priv fn number(m: Map<str, str>, key: str) -> u64 fails { Error } {
+    let v = text(m, key)?
+    try { std.num.parse_u64(v)? } catch {
+        std.Malformed { .. } => fail Error.Bad { detail: "$key is not a number" },
+        std.Overflow { .. } => fail Error.Bad { detail: "$key is too large" },
+    }
+}
+
+priv fn nibble(c: u8) -> u8 fails { Error } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    fail Error.Bad { detail: "not lowercase hex" }
+}
+
+/// Hex that is empty or exactly 32 bytes. These strings are interpolated into SQL.
+priv fn hash32(m: Map<str, str>, key: str) -> Vec<u8> fails { Error } {
+    let v = text(m, key)?
+    if !v.is_empty() && v.len() != 64 { fail Error.Bad { detail: "$key has the wrong length" } }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < v.len() {
+        out.push(nibble(v.byte(i))? * 16 + nibble(v.byte(i + 1))?)
+        i += 2
+    }
+    out
+}
+
+pub fn decode(body: str) -> State fails { Error } {
+    let m: Map<str, str> = Map.new()
+    let first = true
+    let ended = false
+    for line in body.lines() {
+        if first {
+            if line != MAGIC { fail Error.Bad { detail: "not a checkpoint file" } }
+            first = false
+        } else if line == "end" {
+            ended = true
+        } else {
+            let at: u64 = 0
+            while at < line.len() && line.byte(at) != '=' { at += 1 }
+            if at == line.len() { fail Error.Bad { detail: "line without =" } }
+            m.insert(line[0..at].clone(), line[at + 1..line.len()].clone())
+        }
+    }
+    if !ended { fail Error.Bad { detail: "truncated" } }
+    let _ = hash32(m, "last_hash")?
+    let _ = hash32(m, "pending_hash")?
+    State {
+        ns: text(m, "schema")?,
+        contract: text(m, "contract")?,
+        r#region: text(m, "region")?,
+        from_block: number(m, "from")?,
+        to_block: number(m, "to")?,
+        handover: text(m, "handover")? == "yes",
+        last_block: number(m, "last_block")?,
+        last_hash: text(m, "last_hash")?,
+        digest: hash32(m, "digest")?,
+        digest_block: number(m, "digest_block")?,
+        poi_vid: number(m, "poi_vid")?,
+        entities: number(m, "entities")?,
+        pending_block: number(m, "pending_block")?,
+        pending_hash: text(m, "pending_hash")?,
+    }
+}
+
+priv fn guard(condition: str, message: str) -> str {
+    "do $$gsb$$ begin if not ($condition) then raise exception '$message'; end if; end $$gsb$$;\n"
+}
+
+/// Run once, before the first checkpoint is written: the target must hold no data. A handover target
+/// must be the deployment graph-node created for this contract and start block.
+pub fn precheck(s: State, id: u64) -> str {
+    let ns = s.ns
+    if !s.handover {
+        return guard("not exists (select 1 from subgraphs.head where id = $id)", "subgraphs.head already has this deployment")
+    }
+    let start = s.from_block - 1
+    let contract = s.contract
+    let out = guard("exists (select 1 from deployment_schemas where id = $id and name = '$ns')", "$ns is not a graph-node deployment")
+    out.push(guard("exists (select 1 from subgraphs.head where id = $id and block_number is null)", "deployment has already indexed blocks"))
+    out.push(guard("not exists (select 1 from $ns.transfer) and not exists (select 1 from $ns.\"poi2$$\")", "deployment tables are not empty"))
+    out.push(guard("exists (select 1 from subgraphs.subgraph_manifest where id = $id and start_block_number = $start)", "--from is not the start block of the deployment"))
+    out.push(guard("exists (select 1 from subgraphs.subgraph_manifest where id = $id and position('$contract' in lower(raw_yaml)) > 0)", "--contract is not in the deployment manifest"))
+    out
+}
+
+/// Opens a chunk after `s`: refuses a database that moved on without us, then removes whatever an
+/// unrecorded attempt at this chunk left. The row `poi_vid` is removed because the chunk writes it
+/// again, closed or live.
+pub fn chunk_begin(s: State, id: u64) -> str {
+    let ns = s.ns
+    let next = s.last_block + 1
+    let last = s.last_block
+    let last_hash = s.last_hash
+    let pending = s.pending_block
+    let pending_hash = s.pending_hash
+    let at_last = if last_hash.is_empty() {
+        if s.handover { "block_number is null" } else { "false" }
+    } else {
+        "block_number = $last and block_hash = '\\x$last_hash'"
+    }
+    let at_pending = if pending_hash.is_empty() { "false" } else { "block_number = $pending and block_hash = '\\x$pending_hash'" }
+    let none = if !s.handover && last_hash.is_empty() { "not exists (select 1 from subgraphs.head where id = $id) or " } else { "" }
+    let out = guard("${none}exists (select 1 from subgraphs.head where id = $id and (($at_last) or ($at_pending)))", "subgraphs.head does not match the checkpoint: was graph-node started, or is this another database?")
+    if s.poi_vid > 0 {
+        let vid = s.poi_vid
+        let digest = std.enc.hex_str(s.digest.view_of())
+        out.push(guard("exists (select 1 from $ns.\"poi2$$\" where vid = $vid and digest = '\\x$digest')", "poi2$$ does not match the checkpoint"))
+        out.push("delete from $ns.\"poi2$$\" where vid = $vid;\n")
+    }
+    out.push("delete from $ns.\"poi2$$\" where lower(block_range) >= $next;\n")
+    out.push("delete from $ns.transfer where block$$ >= $next;\n")
+    out
+}
+
+/// Closes a chunk: moves `subgraphs.head` to the state `s`.
+pub fn chunk_end(s: State, id: u64) -> str {
+    let block = s.pending_block
+    let hash = s.pending_hash
+    let count = s.entity_count()
+    if s.handover {
+        return "update subgraphs.head set block_hash = '\\x$hash', block_number = $block, entity_count = $count where id = $id;\n"
+    }
+    let out = "insert into subgraphs.head (id, block_hash, block_number, entity_count)
+values ($id, '\\x$hash', $block, $count)
+on conflict (id) do update set block_hash = excluded.block_hash, block_number = excluded.block_number, entity_count = excluded.entity_count;
+"
+    if s.poi_vid > 0 {
+        let vid = s.poi_vid
+        let ns = s.ns
+        out.push("select setval(pg_get_serial_sequence('$ns.\"poi2$$\"', 'vid'), $vid);\n")
+    }
+    out
+}

@@ -36,13 +36,33 @@ pub fn begin(dir: str, ddl: str) needs { std.sys.Fs } fails { Error } {
     append(std.path.join(dir, SCHEMA_FILE), ddl)?
 }
 
-/// The DSN is visible in `ps` while psql runs: pass the password as `PGPASSWORD`, not in the DSN.
-pub fn load(dsn: str, dir: str) needs { std.sys.Process } fails { Error } {
+/// Writes `text` as the whole of `path`.
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "cannot replace a file" },
+    }
+    append(path, text)?
+}
+
+/// Like `write`, but `path` holds the old or the new text at every moment.
+pub fn replace(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    let staged = "$path.tmp"
+    write(staged, text)?
+    try { std.sys.Fs.rename(staged, path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "cannot replace a file" },
+    }
+}
+
+/// Runs the files in one transaction. The DSN is visible in `ps` while psql runs: pass the password
+/// as `PGPASSWORD`, not in the DSN.
+pub fn load(dsn: str, files: [str]) needs { std.sys.Process } fails { Error } {
     let args: Vec<str> = ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d"]
     args.push(dsn.clone())
-    for name in [SCHEMA_FILE, DATA_FILE, FINISH_FILE] {
+    for i in 0..files.len() {
         args.push("-f")
-        args.push(std.path.join(dir, name))
+        args.push(files[i].clone())
     }
     try {
         let cmd = std.sys.command("psql")

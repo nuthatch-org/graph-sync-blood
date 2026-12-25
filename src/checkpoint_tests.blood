@@ -1,0 +1,118 @@
+namespace checkpoint_tests
+
+fn logs_of(spec: [u64]) -> Vec<rpc_parse.Log> fails { rpc_parse.Error } {
+    let tx = "22".repeat(32)
+    let word = "${"00".repeat(12)}${"11".repeat(20)}"
+    let value = "${"00".repeat(31)}05"
+    let topic = abi.TRANSFER_TOPIC0
+    let contract = "11".repeat(20)
+    let json = "["
+    for i in 0..spec.len() {
+        let number = rpc_parse.format_quantity(spec[i])
+        let index = rpc_parse.format_quantity(i)
+        if i > 0 { json.push(",") }
+        json.push("{\"blockNumber\":\"$number\",\"logIndex\":\"$index\",\"blockTimestamp\":\"0x64\",\"address\":\"0x$contract\",\"transactionHash\":\"0x$tx\",\"data\":\"0x$value\",\"topics\":[\"0x$topic\",\"0x$word\",\"0x$word\"]}")
+    }
+    json.push("]")
+    let raw = std.bytes.of_str(json)
+    let logs: Vec<rpc_parse.Log> = Vec.new()
+    rpc_parse.logs(raw.view_of(), 0, 0xffff_ffff, mut logs)?
+    logs
+}
+
+fn feed(mut ix: schema.Indexer, logs: [rpc_parse.Log], mut rows: str, mut poi_rows: str) fails { schema.Error, abi.Error } {
+    let at: u64 = 0
+    while at < logs.len() {
+        let end = app.block_end(logs, at)
+        ix.block(logs[at..end], .None, mut rows, mut poi_rows)?
+        at = end
+    }
+}
+
+fn state() -> checkpoint.State {
+    checkpoint.State.fresh("sgd7", "0xab", "ethereum/base", 10, 99, true)
+}
+
+test "a checkpoint survives encode and decode" {
+    let s = state()
+    s.last_block = 40
+    s.last_hash = "0a".repeat(32)
+    let digest: Vec<u8> = []
+    for i in 0..32u64 { digest.push(i.to_u8()) }
+    s.digest = digest
+    s.digest_block = 39
+    s.poi_vid = 12
+    s.entities = 345
+    s.pending_block = 50
+    s.pending_hash = "ff".repeat(32)
+    let body = checkpoint.encode(s)
+    let back = checkpoint.decode(body)?
+    assert checkpoint.encode(back) == body
+    assert back.entity_count() == 346
+}
+
+test "a damaged checkpoint is refused" {
+    let good = checkpoint.encode(state())
+    // Truncated, foreign, and a hash that would inject SQL.
+    assert (try checkpoint.decode(good.replace("end\n", ""))).is_err()
+    assert (try checkpoint.decode("hello\n")).is_err()
+    assert (try checkpoint.decode(good.replace("last_hash=", "last_hash=';drop"))).is_err()
+    assert (try checkpoint.decode(good.replace("poi_vid=0", "poi_vid=x"))).is_err()
+}
+
+test "resuming from a saved state gives the rows and digest of one run" {
+    let logs = logs_of([11, 11, 12, 15, 15, 20])?
+    let whole = schema.Indexer.new("ethereum/base")
+    let rows = ""
+    let poi_rows = ""
+    feed(mut whole, logs.view_of(), mut rows, mut poi_rows)?
+    whole.close(mut poi_rows)
+
+    // Split before every block boundary.
+    for split in [2u64, 3, 5] {
+        let first = schema.Indexer.new("ethereum/base")
+        let split_rows = ""
+        let split_poi = ""
+        feed(mut first, logs.view_of()[0..split], mut split_rows, mut split_poi)?
+        let s = state()
+        s.digest = first.digest.clone()
+        s.digest_block = first.digest_block
+        s.poi_vid = first.poi_vid
+        s.entities = first.entities
+        let saved = checkpoint.decode(checkpoint.encode(s))?
+        let second = schema.Indexer.new("ethereum/base")
+        second.restore(saved.digest.view_of(), saved.digest_block, saved.poi_vid, saved.entities)
+        feed(mut second, logs.view_of()[split..logs.len()], mut split_rows, mut split_poi)?
+        second.close(mut split_poi)
+        assert split_rows == rows
+        assert split_poi == poi_rows
+        assert std.enc.hex_str(second.digest.view_of()) == std.enc.hex_str(whole.digest.view_of())
+        assert second.entity_count() == whole.entity_count()
+    }
+}
+
+test "a chunk removes what it rewrites and refuses a moved head" {
+    let s = state()
+    let first = checkpoint.chunk_begin(s, 7)
+    assert first.contains("block_number is null")
+    assert first.contains("delete from sgd7.transfer where block$$ >= 10;")
+    assert !first.contains("where vid =")
+
+    s.last_block = 40
+    s.last_hash = "0a".repeat(32)
+    s.poi_vid = 3
+    let digest: Vec<u8> = [1, 2]
+    s.digest = digest
+    let later = checkpoint.chunk_begin(s, 7)
+    assert !later.contains("block_number is null")
+    assert later.contains("block_number = 40")
+    assert later.contains("delete from sgd7.\"poi2$$\" where vid = 3;")
+    assert later.contains("delete from sgd7.\"poi2$$\" where lower(block_range) >= 41;")
+}
+
+test "a handover precheck ties the deployment to the contract and start block" {
+    let sql = checkpoint.precheck(state(), 7)
+    assert sql.contains("start_block_number = 9")
+    assert sql.contains("position('0xab' in lower(raw_yaml))")
+    assert sql.contains("block_number is null")
+}

@@ -4,6 +4,8 @@ pub const USAGE: str = "usage:
   graph-sync-blood poi-verify
   graph-sync-blood sync --rpc <url> --contract <addr> --from <N> --to <M> --schema <sgdN>
                         --causality-region <name> (--out-sql <dir> | --pg <dsn>) [--chunk <blocks>]
+                        [--checkpoint <file> [--handover] [--stop-after-blocks <N>]]
+                        (--logs <fixture.json> replaces --rpc for offline tests)
   graph-sync-blood bench-decode --logs <fixture.json> [--causality-region <name>] [--schema <sgdN>] [--out-sql <dir>]
   graph-sync-blood poi-script <file>"
 
@@ -18,9 +20,11 @@ priv fn flags(args: [str], allowed: [str]) -> Map<str, str> fails { Failure } {
     while i < args.len() {
         // Never echo the argument: a misplaced RPC URL would leak its key.
         if allowed.find_index(|a| a == args[i]).is_none() { fail Failure.Usage { detail: "unknown argument at position $i" } }
-        if i + 1 >= args.len() || out.contains(args[i]) { fail Failure.Usage { detail: "bad or repeated flag at position $i" } }
-        out.insert(args[i].clone(), args[i + 1].clone())
-        i += 2
+        // `--handover` is the one flag without a value.
+        let width: u64 = if args[i] == "--handover" { 1 } else { 2 }
+        if i + width > args.len() || out.contains(args[i]) { fail Failure.Usage { detail: "bad or repeated flag at position $i" } }
+        out.insert(args[i].clone(), if width == 1 { "" } else { args[i + 1].clone() })
+        i += width
     }
     out
 }
@@ -50,9 +54,51 @@ pub fn block_end(logs: [rpc_parse.Log], start: u64) -> u64 {
 
 priv fn copy_block(header: str, rows: str) -> str { if rows.is_empty() { "" } else { "$header$rows\\.\n" } }
 
+/// Where logs come from: a node, or a saved `eth_getLogs` response for tests.
+priv enum Source {
+    Node { url: str },
+    Replay { logs: Vec<rpc_parse.Log> },
+}
+
+priv fn replay(path: str) -> Source needs { std.sys.Fs } fails { rpc_parse.Error, std.sys.IoError } {
+    let body = std.sys.Fs.read(path)?
+    let result = rpc_parse.envelope(body.view_of())?
+    let logs: Vec<rpc_parse.Log> = Vec.new()
+    rpc_parse.logs(result.view_of(), 0, 0xffff_ffff, mut logs)?
+    Source.Replay { logs }
+}
+
+priv struct Tip { hash: str, timestamp: u64 }
+
+/// A replayed block has no header: its hash is its number.
+priv fn header(source: Source, number: u64) -> Tip needs { http.Client, std.sys.Clock } fails { rpc.Error, rpc_parse.Error } {
+    match source {
+        .Node { url } => {
+            let b = rpc.block(url, number)?
+            Tip { hash: std.enc.hex_str(b.hash.view_of()), timestamp: b.timestamp }
+        },
+        .Replay { .. } => {
+            let bytes: Vec<u8> = Vec.with_capacity(32)
+            for i in 0..32u64 { bytes.push(if i < 24 { 0u8 } else { (number >> (8 * (31 - i))).to_u8() }) }
+            Tip { hash: std.enc.hex_str(bytes.view_of()), timestamp: 0 }
+        },
+    }
+}
+
+priv fn save(path: str, state: checkpoint.State) needs { std.sys.Fs } fails { pg.Error } {
+    pg.replace(path, checkpoint.encode(state))?
+}
+
+/// `dir` holds nothing but this one file, which is removed once committed.
+priv fn commit(dsn: str, path: str, sql: str) needs { std.sys.Fs, std.sys.Process } fails { pg.Error, std.sys.IoError } {
+    pg.write(path, sql)?
+    let files: Vec<str> = [path.clone()]
+    pg.load(dsn, files.view_of())?
+    std.sys.Fs.remove(path)?
+}
+
 priv fn sync(f: Map<str, str>) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { Failure, rpc.Error, rpc_parse.Error, schema.Error, abi.Error, pg.Error, std.sys.IoError } {
-    let url = required(f, "--rpc")?
+    fails { Failure, rpc.Error, rpc_parse.Error, schema.Error, abi.Error, pg.Error, checkpoint.Error, std.sys.IoError, std.Malformed } {
     let contract = rpc_parse.hex_bytes(required(f, "--contract")?, 20)?
     if contract.len() != 20 { fail Failure.Usage { detail: "--contract must be 20 bytes" } }
     let from_block = number(f, "--from")?
@@ -65,6 +111,14 @@ priv fn sync(f: Map<str, str>) needs { http.Client, std.sys.Clock, std.sys.Env, 
     if chunk == 0 { fail Failure.Usage { detail: "--chunk must be positive" } }
     let dsn = f.lookup("--pg")
     if dsn.is_some() == f.contains("--out-sql") { fail Failure.Usage { detail: "give exactly one of --pg or --out-sql" } }
+    let handover = f.contains("--handover")
+    let ckpt = f.lookup("--checkpoint")
+    if handover && ckpt.is_none() { fail Failure.Usage { detail: "--handover needs --checkpoint" } }
+    if ckpt.is_some() && dsn.is_none() { fail Failure.Usage { detail: "--checkpoint needs --pg" } }
+    if f.contains("--stop-after-blocks") && ckpt.is_none() { fail Failure.Usage { detail: "--stop-after-blocks needs --checkpoint" } }
+    if f.contains("--logs") == f.contains("--rpc") { fail Failure.Usage { detail: "give exactly one of --rpc or --logs" } }
+    // graph-node resumes from the real block hash, which a replay does not have.
+    if handover && f.contains("--logs") { fail Failure.Usage { detail: "--handover needs --rpc" } }
     let dir = if f.lookup("--out-sql") is .Some(d) { d } else {
         let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
         let stamp = std.sys.Clock.now()
@@ -72,58 +126,142 @@ priv fn sync(f: Map<str, str>) needs { http.Client, std.sys.Clock, std.sys.Env, 
     }
 
     let started = std.sys.Clock.now()
-    let head = rpc.head(url)?
-    if to_block > head { fail Failure.Run { detail: "--to is past the chain head" } }
-    pg.begin(dir, schema.ddl(ns))?
+    let source = if f.lookup("--logs") is .Some(path) { replay(path)? } else { Source.Node { url: required(f, "--rpc")? } }
+    if source is .Node { url } {
+        if to_block > rpc.head(url)? { fail Failure.Run { detail: "--to is past the chain head" } }
+    }
+
+    let contract_hex = std.enc.hex_str(contract.view_of())
+    let state = checkpoint.State.fresh(ns, "0x$contract_hex", r#region, from_block, to_block, handover)
+    let ix = schema.Indexer.new(r#region)
+    let ddl = schema.ddl(ns)
+    if ckpt is .Some(path) {
+        std.sys.Fs.make_dir_all(dir)?
+        let database = dsn ?? ""
+        if std.sys.Fs.exists(path)? {
+            let saved = checkpoint.decode(std.sys.Fs.read_text(path)?)?
+            if saved.ns != ns || saved.contract != state.contract || saved.r#region != r#region
+                || saved.from_block != from_block || saved.to_block != to_block || saved.handover != handover {
+                fail Failure.Run { detail: "the checkpoint belongs to a run with different arguments" }
+            }
+            state = saved
+            if state.last_block >= from_block && state.last_block <= to_block {
+                if header(source, state.last_block)?.hash != state.last_hash {
+                    fail Failure.Run { detail: "the chain no longer has the checkpointed block (reorg)" }
+                }
+            }
+            ix.restore(state.digest.view_of(), state.digest_block, state.poi_vid, state.entities)
+        } else {
+            let setup = if handover { "" } else { ddl.clone() }
+            setup.push(checkpoint.precheck(state, id))
+            commit(database, std.path.join(dir, "precheck.sql"), setup)?
+            save(path, state)?
+        }
+    } else {
+        pg.begin(dir, ddl)?
+    }
     let data = std.path.join(dir, pg.DATA_FILE)
 
-    let ix = schema.Indexer.new(r#region)
-    let next = from_block
+    let end_block = to_block
+    if f.contains("--stop-after-blocks") {
+        let limit = number(f, "--stop-after-blocks")?
+        if limit == 0 { fail Failure.Usage { detail: "--stop-after-blocks must be positive" } }
+        if state.last_block < to_block && to_block - state.last_block > limit { end_block = state.last_block + limit }
+    }
+    let next = state.last_block + 1
+    let first_block = next
     let width = chunk
     let logs_total: u64 = 0
     let requests: u64 = 0
-    loop {
-        let asked = if to_block - next < width { to_block - next + 1 } else { width }
-        let range = rpc.logs_from(url, contract.view_of(), next, to_block, width)?
-        requests += range.requests
-        let got = range.to_block - next + 1
+    while next <= end_block {
+        let asked = if end_block - next < width { end_block - next + 1 } else { width }
+        let fetched: Vec<rpc_parse.Log> = Vec.new()
+        let range_end = next + asked - 1
+        match source {
+            .Node { url } => {
+                let range = rpc.logs_from(url, contract.view_of(), next, end_block, width)?
+                requests += range.requests
+                range_end = range.to_block
+                for log in range.logs { fetched.push(log.clone()) }
+            },
+            .Replay { logs } => {
+                for log in logs {
+                    if log.block_number >= next && log.block_number <= range_end { fetched.push(log.clone()) }
+                }
+            },
+        }
+        let got = range_end - next + 1
         width = if got < asked { got } else if width * 2 <= chunk { width * 2 } else { chunk }
 
         let rows = ""
         let poi_rows = ""
         let at: u64 = 0
-        while at < range.logs.len() {
-            let end = block_end(range.logs.view_of(), at)
+        while at < fetched.len() {
+            let stop = block_end(fetched.view_of(), at)
             let header_time: Option<u64> = .None
-            if range.logs[at].timestamp.is_none() {
-                header_time = .Some(rpc.block(url, range.logs[at].block_number)?.timestamp)
+            if fetched[at].timestamp.is_none() {
+                header_time = .Some(header(source, fetched[at].block_number)?.timestamp)
             }
-            ix.block(range.logs.view_of()[at..end], header_time, mut rows, mut poi_rows)?
-            at = end
+            ix.block(fetched.view_of()[at..stop], header_time, mut rows, mut poi_rows)?
+            at = stop
         }
-        logs_total += range.logs.len()
-        if range.to_block == to_block { ix.close(mut poi_rows) }
-        pg.append(data, copy_block(schema.transfer_copy_header(ns), rows))?
-        pg.append(data, copy_block(schema.poi_copy_header(ns), poi_rows))?
-        if range.to_block == to_block { break }
-        next = range.to_block + 1
+        logs_total += fetched.len()
+        // Every checkpointed chunk leaves the live `poi2$` row in place; the next one rewrites it.
+        if ckpt.is_some() || range_end == to_block { ix.close(mut poi_rows) }
+        let copies = copy_block(schema.transfer_copy_header(ns), rows)
+        copies.push(copy_block(schema.poi_copy_header(ns), poi_rows))
+
+        if ckpt is .Some(path) {
+            let database = dsn ?? ""
+            let tip = header(source, range_end)?
+            state.pending_block = range_end
+            state.pending_hash = tip.hash.clone()
+            save(path, state)?
+            let sql = checkpoint.chunk_begin(state, id)
+            sql.push(copies)
+            state.digest = ix.digest.clone()
+            state.digest_block = ix.digest_block
+            state.poi_vid = ix.poi_vid
+            state.entities = ix.entities
+            sql.push(checkpoint.chunk_end(state, id))
+            if range_end == to_block {
+                sql.push(if handover { schema.analyze(ns) } else { schema.indexes(ns) })
+            }
+            commit(database, std.path.join(dir, "chunk.sql"), sql)?
+            state.last_block = range_end
+            state.last_hash = tip.hash.clone()
+            save(path, state)?
+        } else {
+            pg.append(data, copies)?
+        }
+        next = range_end + 1
     }
 
-    let tip = rpc.block(url, to_block)?
-    let finish = schema.head_update(id, to_block, tip.hash.view_of(), ix.entity_count())
-    if ix.poi_vid > 0 {
-        let vid = ix.poi_vid
-        finish.push("select setval(pg_get_serial_sequence('$ns.\"poi2$$\"', 'vid'), $vid);\n")
-    }
-    finish.push(schema.indexes(ns))
-    pg.append(std.path.join(dir, pg.FINISH_FILE), finish)?
-    if dsn is .Some(d) {
-        pg.load(d, dir)?
-        for name in [pg.SCHEMA_FILE, pg.DATA_FILE, pg.FINISH_FILE] { std.sys.Fs.remove(std.path.join(dir, name))? }
+    if ckpt.is_none() {
+        let tip = rpc_tip(source, to_block)?
+        let finish = schema.head_update(id, to_block, tip, ix.entity_count())
+        if ix.poi_vid > 0 {
+            let vid = ix.poi_vid
+            finish.push("select setval(pg_get_serial_sequence('$ns.\"poi2$$\"', 'vid'), $vid);\n")
+        }
+        finish.push(schema.indexes(ns))
+        pg.append(std.path.join(dir, pg.FINISH_FILE), finish)?
+        if dsn is .Some(d) {
+            let files: Vec<str> = Vec.new()
+            for name in [pg.SCHEMA_FILE, pg.DATA_FILE, pg.FINISH_FILE] { files.push(std.path.join(dir, name)) }
+            pg.load(d, files.view_of())?
+            for path in files { std.sys.Fs.remove(path)? }
+        }
     }
     let ms = (std.sys.Clock.now() - started) / 1_000_000
     let digest = std.enc.hex_str(ix.digest.view_of())
-    say("blocks=${to_block - from_block + 1} logs=$logs_total requests=$requests elapsed_ms=$ms poi2=$digest\n")?
+    let blocks = next - first_block
+    let status = if next > to_block { "complete" } else { "stopped" }
+    say("blocks=$blocks logs=$logs_total requests=$requests elapsed_ms=$ms last_block=${next - 1} status=$status poi2=$digest\n")?
+}
+
+priv fn rpc_tip(source: Source, number: u64) -> str needs { http.Client, std.sys.Clock } fails { rpc.Error, rpc_parse.Error } {
+    header(source, number)?.hash.clone()
 }
 
 priv fn bench(f: Map<str, str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
@@ -184,7 +322,7 @@ priv fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn dispatch(args: [str]) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { Failure, rpc.Error, rpc_parse.Error, schema.Error, abi.Error, pg.Error, script.Error, std.sys.IoError, std.Malformed } {
+    fails { Failure, rpc.Error, rpc_parse.Error, schema.Error, abi.Error, pg.Error, checkpoint.Error, script.Error, std.sys.IoError, std.Malformed } {
     if args.is_empty() { fail Failure.Usage { detail: "missing command" } }
     if args[0] == "poi-verify" && args.len() == 1 {
         let passed: u64 = 0
@@ -198,7 +336,7 @@ priv fn dispatch(args: [str]) -> u8 needs { http.Client, std.sys.Clock, std.sys.
     } else if args[0] == "poi-script" && args.len() == 2 {
         say(script.run(std.sys.Fs.read_text(args[1])?)?)?
     } else if args[0] == "sync" {
-        sync(flags(args, ["--rpc", "--contract", "--from", "--to", "--schema", "--causality-region", "--pg", "--out-sql", "--chunk"])?)?
+        sync(flags(args, ["--rpc", "--contract", "--from", "--to", "--schema", "--causality-region", "--pg", "--out-sql", "--chunk", "--checkpoint", "--handover", "--stop-after-blocks", "--logs"])?)?
     } else if args[0] == "bench-decode" {
         bench(flags(args, ["--logs", "--causality-region", "--schema", "--out-sql"])?)?
     } else {
@@ -238,6 +376,7 @@ pub fn main() -> u8 {
                 abi.Error.WrongTopicCount { got } => report("Transfer log with $got topics: not ERC-20"),
                 abi.Error.WrongDataLength { got } => report("Transfer log with $got data bytes"),
                 abi.Error.DirtyAddress => report("Transfer log with a malformed address topic"),
+                checkpoint.Error.Bad { detail } => report("checkpoint: $detail"),
                 pg.Error.Io { detail } => report("write failed: $detail"),
                 pg.Error.Exists => report("output directory already holds a run"),
                 pg.Error.Psql { detail } => report("psql: $detail"),
