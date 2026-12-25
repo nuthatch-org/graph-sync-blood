@@ -1,0 +1,1 @@
+{"name":"bench","private":true,"dependencies":{"@graphprotocol/graph-cli":"0.98.1","@graphprotocol/graph-ts":"0.38.2"}}
