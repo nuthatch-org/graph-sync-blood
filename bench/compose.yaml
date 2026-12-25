@@ -1,0 +1,26 @@
+name: gsb-bench
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-cshared_preload_libraries=pg_stat_statements", "-cmax_connections=200"]
+    environment:
+      POSTGRES_USER: graph
+      POSTGRES_PASSWORD: graph
+      POSTGRES_DB: graph
+      POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C"
+    ports: ["127.0.0.1:55433:5432"]
+  ipfs:
+    image: ipfs/kubo:v0.34.1
+    ports: ["127.0.0.1:55001:5001"]
+  graph-node:
+    image: graphprotocol/graph-node:${GRAPH_NODE_TAG:-latest}
+    depends_on: [postgres, ipfs]
+    environment:
+      postgres_host: postgres
+      postgres_user: graph
+      postgres_pass: graph
+      postgres_db: graph
+      ipfs: "ipfs:5001"
+      ethereum: "base:${RPC}"
+      GRAPH_LOG: info
+    ports: ["127.0.0.1:58020:8020", "127.0.0.1:58030:8030"]

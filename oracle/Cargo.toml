@@ -1,0 +1,14 @@
+[package]
+name = "poi-oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# graph-node's own proof_of_indexing, not a re-implementation.
+graph = { path = "/tmp/graph-node-ref/graph" }
+hex = "0.4"
+# No system libpq needed: the graph crate links it through diesel.
+pq-sys = { version = "=0.7.5", features = ["bundled"] }
+
+[workspace]
