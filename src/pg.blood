@@ -1,0 +1,55 @@
+/// Writes the SQL files and, for `--pg`, loads them with `psql` in one transaction.
+namespace pg
+
+pub const SCHEMA_FILE: str = "00_schema.sql"
+pub const DATA_FILE: str = "10_data.sql"
+pub const FINISH_FILE: str = "20_head_indexes.sql"
+
+pub enum Error {
+    Io { detail: str },
+    Exists,
+    Psql { detail: str },
+}
+
+pub fn append(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close(move fd)?
+        let raw = std.bytes.of_str(text)
+        std.sys.Fs.write_all(fd, raw.view_of())?
+    } catch {
+        e => fail Error.Io { detail: "$e" },
+    }
+}
+
+/// Creates `dir` and the schema file. An earlier run's output is never appended to.
+pub fn begin(dir: str, ddl: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for name in [SCHEMA_FILE, DATA_FILE, FINISH_FILE] {
+            if std.sys.Fs.exists(std.path.join(dir, name))? { fail Error.Exists }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io { detail: "cannot prepare output directory" },
+        e => fail e,
+    }
+    append(std.path.join(dir, SCHEMA_FILE), ddl)?
+}
+
+/// The DSN is visible in `ps` while psql runs: pass the password as `PGPASSWORD`, not in the DSN.
+pub fn load(dsn: str, dir: str) needs { std.sys.Process } fails { Error } {
+    let args: Vec<str> = ["-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-d"]
+    args.push(dsn.clone())
+    for name in [SCHEMA_FILE, DATA_FILE, FINISH_FILE] {
+        args.push("-f")
+        args.push(std.path.join(dir, name))
+    }
+    try {
+        let cmd = std.sys.command("psql")
+        cmd.args = args
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Psql { detail: "could not run psql" },
+        std.sys.Nonzero { output } => fail Error.Psql { detail: output.stderr.clone() },
+    }
+}

@@ -1,0 +1,105 @@
+/// JSON-RPC over HTTPS with bounded retry and adaptive `eth_getLogs`.
+/// The endpoint URL usually carries an API key: it is never printed.
+namespace rpc
+
+const MAX_ATTEMPTS: u64 = 6
+const TIMEOUT_MS: u64 = 30_000
+const MAX_RESPONSE_BYTES: u64 = 67_108_864
+
+pub enum Error {
+    Transport { detail: str },
+    Http { status: u64 },
+    Parse { cause: rpc_parse.Error },
+}
+
+/// One POST. Error details are fixed strings because client errors embed the URL.
+priv fn post(url: str, body: str) -> (u64, Vec<u8>) needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: TIMEOUT_MS })
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+    try {
+        let resp = http.Client.execute(req)?
+        (resp.status.to_u64(), resp.body.clone())
+    } catch {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Insecure => fail Error.Transport { detail: "plain http refused" },
+            http.RequestError.Tls { .. } => fail Error.Transport { detail: "tls failed" },
+            _ => fail Error.Transport { detail: "request failed" },
+        },
+        http.ClientError.Response { kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => fail Error.Parse { cause: rpc_parse.Error.RangeLimit },
+            _ => fail Error.Transport { detail: "bad http response" },
+        },
+    }
+}
+
+/// The raw `result`. Rate limits, 5xx and dropped connections are retried with doubling delays.
+pub fn call(url: str, method: str, params: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    let body = rpc_parse.request(method, params)
+    let delay_ms: u64 = 250
+    let attempt: u64 = 1
+    loop {
+        let failure = try {
+            let (status, reply) = post(url, body)?
+            if status == 429 || status == 408 || status >= 500 {
+                // A range limit can arrive under a 5xx.
+                if (try rpc_parse.envelope(reply.view_of())) is .Err(.RangeLimit) { fail Error.Parse { cause: rpc_parse.Error.RangeLimit } }
+                Error.Http { status }
+            } else {
+                try { return rpc_parse.envelope(reply.view_of())? } catch {
+                    rpc_parse.Error.RateLimit => Error.Http { status: 429 },
+                    e => fail Error.Parse { cause: e },
+                }
+            }
+        } catch {
+            Error.Transport { detail } => Error.Transport { detail: detail.clone() },
+            e => fail e,
+        }
+        if attempt == MAX_ATTEMPTS { fail failure }
+        std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000))
+        delay_ms *= 2
+        attempt += 1
+    }
+}
+
+pub fn head(url: str) -> u64 needs { http.Client, std.sys.Clock } fails { Error, rpc_parse.Error } {
+    let result = call(url, "eth_blockNumber", "[]")?
+    rpc_parse.head(result.view_of())?
+}
+
+pub fn block(url: str, number: u64) -> rpc_parse.Block needs { http.Client, std.sys.Clock } fails { Error, rpc_parse.Error } {
+    let tag = rpc_parse.format_quantity(number)
+    let result = call(url, "eth_getBlockByNumber", "[\"$tag\",false]")?
+    let block = rpc_parse.block(result.view_of())?
+    if block.number != number { fail rpc_parse.Error.Decode { detail: "wrong block returned" } }
+    block
+}
+
+pub struct Range {
+    pub logs: Vec<rpc_parse.Log>
+    pub to_block: u64
+    pub requests: u64
+}
+
+/// Logs from `from_block`, at most `chunk` blocks. `chunk` halves until the node accepts.
+pub fn logs_from(url: str, address: [u8], from_block: u64, last: u64, chunk0: u64) -> Range needs { http.Client, std.sys.Clock } fails { Error, rpc_parse.Error } {
+    let requests: u64 = 0
+    let chunk = chunk0
+    loop {
+        let to_block = if last - from_block < chunk { last } else { from_block + chunk - 1 }
+        requests += 1
+        try {
+            let result = call(url, "eth_getLogs", rpc_parse.logs_params(address, from_block, to_block))?
+            let logs: Vec<rpc_parse.Log> = Vec.new()
+            rpc_parse.logs(result.view_of(), from_block, to_block, mut logs)?
+            return Range { logs, to_block, requests }
+        } catch {
+            Error.Parse { cause } => {
+                if !(cause is .RangeLimit) || to_block == from_block { fail Error.Parse { cause } }
+                chunk = (to_block - from_block + 1) / 2
+            },
+            e => fail e,
+        }
+    }
+}

@@ -1,0 +1,197 @@
+/// `sgd<N>` DDL, COPY rows and `subgraphs.head` for the `graph init` ERC-20 `Transfer` entity.
+namespace schema
+
+@derive(Copy)
+pub enum Error {
+    BadSchemaName,
+    MissingTimestamp,
+}
+
+/// The deployment id from `sgd<N>`. The name is interpolated into SQL, so nothing else is accepted.
+pub fn deployment_id(name: str) -> u64 fails { Error } {
+    if !name.starts_with("sgd") || name.len() < 4 || name.len() > 12 || name.byte(3) == '0' { fail Error.BadSchemaName }
+    let n: u64 = 0
+    for i in 3..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { fail Error.BadSchemaName }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Tables without secondary indexes. `vid` for `transfer` is graph-node's specVersion >= 1.3.0 layout.
+pub fn ddl(ns: str) -> str {
+    "create extension if not exists btree_gist;
+create schema $ns;
+create table $ns.transfer (
+    vid bigint primary key,
+    block$$ int not null,
+    id bytea not null,
+    \"from\" bytea not null,
+    \"to\" bytea not null,
+    value numeric not null,
+    block_number numeric not null,
+    block_timestamp numeric not null,
+    transaction_hash bytea not null
+);
+create table $ns.\"poi2$$\" (
+    vid bigserial primary key,
+    block_range int4range not null,
+    digest bytea not null,
+    id text not null
+);
+create schema if not exists subgraphs;
+create table if not exists subgraphs.head (
+    id int primary key,
+    block_hash bytea,
+    block_number int,
+    entity_count int8 not null,
+    firehose_cursor text
+);
+"
+}
+
+/// Built after the load.
+pub fn indexes(ns: str) -> str {
+    let out = "alter table $ns.transfer add constraint transfer_id_key unique (id);
+create index transfer_block on $ns.transfer using btree (block$$);
+create index attr_0_0_transfer_id on $ns.transfer using btree (id);
+"
+    let n: u64 = 1
+    for column in ["from", "to"] {
+        out.push("create index attr_0_${n}_transfer_$column on $ns.transfer using btree (substring(\"$column\", 1, 64));\n")
+        n += 1
+    }
+    for column in ["value", "block_number", "block_timestamp"] {
+        out.push("create index attr_0_${n}_transfer_$column on $ns.transfer using btree (\"$column\");\n")
+        n += 1
+    }
+    out.push("create index attr_0_6_transfer_transaction_hash on $ns.transfer using btree (substring(transaction_hash, 1, 64));
+create index poi2$$_id_block_range_excl on $ns.\"poi2$$\" using gist (id, block_range);
+create index brin_poi2$$ on $ns.\"poi2$$\" using brin (lower(block_range), coalesce(upper(block_range), 2147483647), vid);
+create index poi2$$_block_range_closed on $ns.\"poi2$$\" (coalesce(upper(block_range), 2147483647)) where coalesce(upper(block_range), 2147483647) < 2147483647;
+analyze $ns.transfer;
+analyze $ns.\"poi2$$\";
+")
+    out
+}
+
+/// A plain insert: an existing `id` belongs to another deployment and must abort the load.
+pub fn head_update(id: u64, block_number: u64, block_hash: [u8], entity_count: u64) -> str {
+    let hash = std.enc.hex_str(block_hash)
+    "insert into subgraphs.head (id, block_hash, block_number, entity_count)
+values ($id, '\\x$hash', $block_number, $entity_count);
+"
+}
+
+pub fn transfer_copy_header(ns: str) -> str {
+    "copy $ns.transfer (vid, block$$, id, \"from\", \"to\", value, block_number, block_timestamp, transaction_hash) from stdin;\n"
+}
+
+pub fn poi_copy_header(ns: str) -> str { "copy $ns.\"poi2$$\" (vid, block_range, digest, id) from stdin;\n" }
+
+/// COPY text format: the backslash of `\x` is itself escaped.
+priv fn push_bytea(mut out: str, v: [u8]) {
+    out.push("\\\\x")
+    out.push(std.enc.hex_str(v))
+}
+
+priv fn push_text(mut out: str, v: str) {
+    out.push(v.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r"))
+}
+
+/// One `poi2$` version; `end` is exclusive, `.None` for the live row.
+pub fn poi_row(mut out: str, vid: u64, start: u64, end: Option<u64>, digest: [u8], r#region: str) {
+    let upper = if end is .Some(e) { "$e" } else { "" }
+    out.push("$vid\t[$start,$upper)\t")
+    push_bytea(mut out, digest)
+    out.push("\t")
+    push_text(mut out, r#region)
+    out.push("\n")
+}
+
+/// Running state for one causality region across blocks.
+pub struct Indexer {
+    pub r#region: str
+    pub digest: Vec<u8> = []
+    pub digest_block: u64 = 0
+    pub poi_vid: u64 = 0
+    pub entities: u64 = 0
+    secret: [u8; 192]
+}
+
+pub fn Indexer.new(r#region: str) -> Indexer { Indexer { r#region: r#region.clone(), secret: hash.secret() } }
+
+/// Maps one block's logs (all of them, in log order) to entity rows and advances the PoI.
+/// `poi_rows` receives the version this block supersedes.
+pub fn Indexer.block(mut ix: Indexer, logs: [rpc_parse.Log], header_time: Option<u64>, mut rows: str, mut poi_rows: str) fails { Error, abi.Error } {
+    if logs.is_empty() { return }
+    let number = logs[0].block_number
+    let stream = poi.BlockStream.new(number, ix.secret)
+    // graph-node: vid = (block << 32) + sequence, sequence starting at 100.
+    let vid = (number << 32) + 100
+    for i in 0..logs.len() {
+        let transfer = abi.decode_transfer(logs[i].topics.view_of(), logs[i].data.view_of())?
+        let time = logs[i].timestamp ?? header_time ?? 0
+        if time == 0 { fail Error.MissingTimestamp }
+
+        // event.transaction.hash.concatI32(event.logIndex.toI32())
+        let id: Vec<u8> = Vec.with_capacity(36)
+        for j in 0..32u64 { id.push(logs[i].tx_hash[j]) }
+        for j in 0..4u64 { id.push((logs[i].log_index >> (8 * j)).to_u8()) }
+        let id_hex = std.enc.hex_str(id.view_of())
+        let key = "0x$id_hex"
+
+        let value = abi.decimal(transfer.value_le.view_of())
+        rows.push("$vid\t$number\t")
+        push_bytea(mut rows, id.view_of())
+        rows.push("\t")
+        push_bytea(mut rows, transfer.sender.view_of())
+        rows.push("\t")
+        push_bytea(mut rows, transfer.recipient.view_of())
+        rows.push("\t$value\t$number\t$time\t")
+        push_bytea(mut rows, logs[i].tx_hash.view_of())
+        rows.push("\n")
+
+        let number_le = le_bytes(number)
+        let time_le = le_bytes(time)
+        let fields: Vec<poi.Field> = Vec.with_capacity(7)
+        fields.push(poi.Field { name: "id", value: poi.Value.Bytes { v: id } })
+        fields.push(poi.Field { name: "from", value: poi.Value.Bytes { v: transfer.sender.clone() } })
+        fields.push(poi.Field { name: "to", value: poi.Value.Bytes { v: transfer.recipient.clone() } })
+        fields.push(poi.Field { name: "value", value: poi.Value.BigInt { negative: false, le: transfer.value_le.clone() } })
+        fields.push(poi.Field { name: "blockNumber", value: poi.Value.BigInt { negative: false, le: number_le } })
+        fields.push(poi.Field { name: "blockTimestamp", value: poi.Value.BigInt { negative: false, le: time_le } })
+        fields.push(poi.Field { name: "transactionHash", value: poi.Value.Bytes { v: logs[i].tx_hash.clone() } })
+        stream.start_handler()
+        stream.set_entity("Transfer", key, fields.view_of())
+        vid += 1
+        ix.entities += 1
+    }
+    let next = stream.pause(ix.digest.view_of())
+    if !ix.digest.is_empty() {
+        poi_row(mut poi_rows, ix.poi_vid, ix.digest_block, .Some(number), ix.digest.view_of(), ix.r#region)
+    }
+    ix.digest = next
+    ix.digest_block = number
+    ix.poi_vid += 1
+}
+
+/// The live `poi2$` row, once the last block is in.
+pub fn Indexer.close(ix: Indexer, mut poi_rows: str) {
+    if ix.digest.is_empty() { return }
+    poi_row(mut poi_rows, ix.poi_vid, ix.digest_block, .None, ix.digest.view_of(), ix.r#region)
+}
+
+/// Transfers plus the `Poi$` entity, which graph-node counts too.
+pub fn Indexer.entity_count(ix: Indexer) -> u64 { if ix.digest.is_empty() { 0 } else { ix.entities + 1 } }
+
+priv fn le_bytes(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8)
+    let rest = v
+    while rest != 0 {
+        out.push(rest.to_u8())
+        rest = rest >> 8
+    }
+    out
+}
