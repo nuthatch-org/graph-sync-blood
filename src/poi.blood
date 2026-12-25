@@ -1,0 +1,276 @@
+/// graph-node Proof of Indexing, `ProofOfIndexingVersion::Fast` (specVersion >= 0.0.6).
+/// Byte layout and graph-node citations: docs/DESIGN.md.
+namespace poi
+
+@derive(Copy)
+pub struct Addr { pub lo: u64, pub hi: u64 }
+
+pub const ROOT: Addr = Addr { lo: 17, hi: 0 }
+
+@overflow(wrap)
+pub fn Addr.child(a: Addr, n: u64) -> Addr {
+    let k: u64 = 486187739
+    let lo = a.lo * k
+    let sum = lo + n
+    let carry: u64 = if sum < lo { 1 } else { 0 }
+    Addr { lo: sum, hi: a.hi * k + std.u64.mul_hi(a.lo, k) + carry }
+}
+
+@derive(Copy)
+struct U192 { a: u64, b: u64, c: u64 }
+
+const MIX_P: U192 = U192 { a: 2305843009213693959, b: 2305843009213693950, c: 0 }
+const MIX_I: U192 = U192 { a: 16140901064495857665, b: 0xffff_ffff_ffff_ffff, c: 0xffff_ffff_ffff_ffff }
+
+@overflow(wrap)
+fn U192.add(x: U192, y: U192) -> U192 {
+    let a = x.a + y.a
+    let c0: u64 = if a < x.a { 1 } else { 0 }
+    let t = x.b + y.b
+    let b = t + c0
+    let c1: u64 = if t < x.b { 1 } else { 0 }
+    let c2: u64 = if b < t { 1 } else { 0 }
+    U192 { a, b, c: x.c + y.c + c1 + c2 }
+}
+
+@overflow(wrap)
+fn U192.mul(x: U192, y: U192) -> U192 {
+    let r0 = x.a * y.a
+    let r1 = std.u64.mul_hi(x.a, y.a)
+    let lo0 = x.b * y.a
+    let s0 = lo0 + r1
+    let o0: u64 = if s0 < lo0 { 1 } else { 0 }
+    let lo1 = x.a * y.b
+    let s1 = lo1 + s0
+    let o1: u64 = if s1 < lo1 { 1 } else { 0 }
+    let r2 = std.u64.mul_hi(x.b, y.a) + o0 + std.u64.mul_hi(x.a, y.b) + o1
+        + x.c * y.a + x.b * y.b + x.a * y.c
+    U192 { a: r0, b: s1, c: r2 }
+}
+
+/// FldMix: u(x, y) = P + Q(x + y) + R x y, mod 2^192. Commutative and associative.
+fn mix_u(x: U192, y: U192) -> U192 {
+    let q = U192 { a: 0xffff_ffff_ffff_fff9, b: 0, c: 0 }
+    let r = U192 { a: 8, b: 0, c: 0 }
+    MIX_P.add(q.mul(x.add(y))).add(r.mul(x).mul(y))
+}
+
+pub struct Hasher {
+    mixer: U192
+    count: u64
+    secret: [u8; 192]
+}
+
+pub fn Hasher.new(secret: [u8; 192]) -> Hasher { Hasher { mixer: MIX_I, count: 0, secret } }
+
+@overflow(wrap)
+pub fn Hasher.write(mut h: Hasher, at: Addr, bytes: [u8]) {
+    let x = hash.xxh3_128(bytes, h.secret, at.lo)
+    h.mixer = mix_u(h.mixer, U192 { a: at.hi & 0x7fff_ffff_ffff_ffff, b: x.lo, c: x.hi })
+    h.count += 1
+}
+
+fn push_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 { out.push((v >> (8 * i)).to_u8()) }
+}
+
+pub fn Hasher.to_bytes(h: Hasher) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    push_le(mut out, h.mixer.a)
+    push_le(mut out, h.mixer.b)
+    push_le(mut out, h.mixer.c)
+    push_le(mut out, h.count)
+    out
+}
+
+/// `digest` must be 32 bytes.
+pub fn Hasher.from_bytes(digest: [u8], secret: [u8; 192]) -> Hasher {
+    Hasher {
+        mixer: U192 { a: hash.le64(digest, 0), b: hash.le64(digest, 8), c: hash.le64(digest, 16) },
+        count: hash.le64(digest, 24),
+        secret,
+    }
+}
+
+@overflow(wrap)
+pub fn Hasher.mixin(mut h: Hasher, other: Hasher) {
+    h.mixer = mix_u(h.mixer, other.mixer)
+    h.count += other.count
+}
+
+pub fn Hasher.finish(h: Hasher) -> hash.U128 {
+    let mixer: Vec<u8> = Vec.with_capacity(24)
+    push_le(mut mixer, h.mixer.a)
+    push_le(mut mixer, h.mixer.b)
+    push_le(mut mixer, h.mixer.c)
+    hash.xxh3_128(mixer.view_of(), h.secret, h.count)
+}
+
+// ---- StableHash impls ----
+
+fn Hasher.bytes(mut h: Hasher, at: Addr, v: [u8]) {
+    if !v.is_empty() { h.write(at, v) }
+}
+
+fn Hasher.text(mut h: Hasher, at: Addr, v: str) {
+    let raw = std.bytes.of_str(v)
+    h.bytes(at, raw.view_of())
+}
+
+/// `AsInt`: little endian magnitude with high zero bytes trimmed; zero writes nothing.
+fn Hasher.int(mut h: Hasher, at: Addr, negative: bool, le: [u8]) {
+    if negative { h.write(at.child(0), le[0..0]) }
+    let end = le.len()
+    while end > 0 && le[end - 1] == 0 { end -= 1 }
+    if end > 0 { h.write(at, le[0..end]) }
+}
+
+fn Hasher.uint(mut h: Hasher, at: Addr, v: u64) {
+    let le: Vec<u8> = Vec.with_capacity(8)
+    push_le(mut le, v)
+    h.int(at, false, le.view_of())
+}
+
+/// The subset of graph-node's `Value` that M0 writes. `BigInt` carries its little endian magnitude.
+pub enum Value {
+    Null,
+    Str { v: str },
+    Int { v: i64 },
+    Bytes { v: Vec<u8> },
+    BigInt { negative: bool, le: Vec<u8> },
+    Bool { v: bool },
+}
+
+pub struct Field {
+    pub name: str
+    pub value: Value
+}
+
+fn Hasher.value(mut h: Hasher, at: Addr, value: Value) {
+    let inner = at.child(0)
+    let tag: u8 = match value {
+        .Null => return,
+        .Str { v } => {
+            h.text(inner, v)
+            1u8
+        },
+        .Int { v } => {
+            // `Value::Int` is an i32; its magnitude fits a u64.
+            let magnitude = if v < 0 { (0i64 - v).to_u64() } else { v.to_u64() }
+            let le: Vec<u8> = Vec.with_capacity(8)
+            push_le(mut le, magnitude)
+            h.int(inner, v < 0, le.view_of())
+            2u8
+        },
+        .Bool { v } => {
+            if v {
+                let none: [u8; 1] = [0]
+                h.write(inner, none[0..0])
+            }
+            4u8
+        },
+        .Bytes { v } => {
+            h.bytes(inner, v.view_of())
+            6u8
+        },
+        .BigInt { negative, le } => {
+            h.int(inner, negative, le.view_of())
+            7u8
+        },
+    }
+    let marker: [u8; 1] = [tag]
+    h.write(at, marker[0..1])
+}
+
+// ---- events ----
+
+/// One causality region within one block.
+pub struct BlockStream {
+    pub vec_length: u64 = 0
+    pub handler_start: u64 = 0
+    block: u64
+    hasher: Hasher
+}
+
+pub fn BlockStream.new(block: u64, secret: [u8; 192]) -> BlockStream { BlockStream { block, hasher: Hasher.new(secret) } }
+
+pub fn BlockStream.start_handler(mut s: BlockStream) { s.handler_start = s.vec_length }
+
+fn BlockStream.event_addr(s: BlockStream) -> Addr { ROOT.child(1).child(0).child(s.block).child(0).child(s.vec_length) }
+
+fn BlockStream.close_event(mut s: BlockStream, at: Addr, variant: u8) {
+    let marker: [u8; 1] = [variant]
+    s.hasher.write(at, marker[0..1])
+    s.vec_length += 1
+}
+
+pub fn BlockStream.remove_entity(mut s: BlockStream, entity_type: str, id: str) {
+    let at = s.event_addr()
+    s.hasher.text(at.child(0), entity_type)
+    s.hasher.text(at.child(1), id)
+    s.close_event(at, 1)
+}
+
+/// `id` is the key as graph-node prints it (`0x..` for Bytes ids); `fields` must include `id`
+/// and never `vid`.
+pub fn BlockStream.set_entity(mut s: BlockStream, entity_type: str, id: str, fields: [Field]) {
+    let at = s.event_addr()
+    s.hasher.text(at.child(0), entity_type)
+    s.hasher.text(at.child(1), id)
+    let data = at.child(2)
+    for i in 0..fields.len() {
+        // AsUnorderedSet: each member is hashed alone, then mixed in at the set's address.
+        let member = Hasher.new(s.hasher.secret)
+        member.text(ROOT.child(0), fields[i].name)
+        member.value(ROOT.child(1), fields[i].value)
+        let digest = member.to_bytes()
+        s.hasher.write(data, digest.view_of())
+    }
+    s.close_event(at, 2)
+}
+
+pub fn BlockStream.deterministic_error(mut s: BlockStream) {
+    let redacted = s.vec_length - s.handler_start
+    let at = s.event_addr()
+    s.hasher.uint(at.child(0), redacted)
+    s.close_event(at, 3)
+}
+
+/// The `poi2$.digest` after this block. `previous` is empty for the first block of a region,
+/// otherwise the 32 byte digest (legacy 'transition' digests are not supported).
+pub fn BlockStream.pause(mut s: BlockStream, previous: [u8]) -> Vec<u8> {
+    s.hasher.uint(ROOT.child(1).child(0).child(s.block).child(0), s.vec_length)
+    if previous.len() == 32 { s.hasher.mixin(Hasher.from_bytes(previous, s.hasher.secret)) }
+    s.hasher.to_bytes()
+}
+
+// ---- public PoI ----
+
+pub struct Region {
+    pub name: str
+    pub digest: Vec<u8>
+}
+
+/// `ProofOfIndexingFinisher`: the value the index-node API reports. `indexer` empty means none.
+pub fn public_poi(deployment: str, block_number: u64, block_hash: [u8], indexer: [u8], regions: [Region], secret: [u8; 192]) -> [u8; 32] {
+    let state = Hasher.new(secret)
+    state.text(ROOT.child(1).child(0), deployment)
+    state.bytes(ROOT.child(2), block_hash)
+    if !indexer.is_empty() {
+        let at = ROOT.child(3)
+        state.bytes(at.child(0), indexer)
+        state.write(at, indexer[0..0])
+    }
+    for i in 0..regions.len() {
+        let r#region = Hasher.from_bytes(regions[i].digest.view_of(), secret)
+        r#region.uint(ROOT.child(1).child(0), block_number + 1)
+        r#region.text(ROOT.child(0), regions[i].name)
+        let bytes = r#region.to_bytes()
+        state.bytes(ROOT.child(0), bytes.view_of())
+    }
+    let h = state.finish()
+    let le: Vec<u8> = Vec.with_capacity(16)
+    push_le(mut le, h.lo)
+    push_le(mut le, h.hi)
+    hash.keccak256(le.view_of())
+}

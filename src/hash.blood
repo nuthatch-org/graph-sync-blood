@@ -1,0 +1,254 @@
+/// XXH3-128 (seeded) and Keccak-256. Neither is in Blood 0.0.22's std.
+namespace hash
+
+@derive(Copy, Eq)
+pub struct U128 { pub lo: u64, pub hi: u64 }
+
+const P32_1: u64 = 0x9E3779B1
+const P32_2: u64 = 0x85EBCA77
+const P32_3: u64 = 0xC2B2AE3D
+const P64_1: u64 = 0x9E3779B185EBCA87
+const P64_2: u64 = 0xC2B2AE3D27D4EB4F
+const P64_3: u64 = 0x165667B19E3779F9
+const P64_4: u64 = 0x85EBCA77C2B2AE63
+const P64_5: u64 = 0x27D4EB2F165667C5
+const MX1: u64 = 0x165667919E3779F9
+const MX2: u64 = 0x9FB21C651E98DF25
+
+const SECRET_HEX: str = "b8fe6c3923a44bbe7c01812cf721ad1cded46de9839097db7240a4a4b7b3671fcb79e64eccc0e578825ad07dccff7221b8084674f743248ee03590e6813a264c3c2852bb91c300cb88d0658b1b532ea371644897a20df94e3819ef46a9deacd8a8fa763fe39c343ff9dcbbc7c70b4f1d8a51e04bcdb45931c89f7ec9d9787364eac5ac8334d3ebc3c581a0fffa1363eb170ddd51b7f0da49d316552629d4689e2b16be587d47a1fc8ff8b8d17ad031ce45cb3a8f95160428afd7fbcabb4b407e"
+
+/// The default secret, parsed once per hasher and passed down.
+pub fn secret() -> [u8; 192] {
+    let out: [u8; 192] = [0; 192]
+    for i in 0..192u64 {
+        let hi = std.enc.hex_nibble(SECRET_HEX.byte(i * 2)) ?? 0
+        let lo = std.enc.hex_nibble(SECRET_HEX.byte(i * 2 + 1)) ?? 0
+        out[i] = (hi << 4) | lo
+    }
+    out
+}
+
+pub fn le32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+pub fn le64(d: [u8], at: u64) -> u64 { le32(d, at) | (le32(d, at + 4) << 32) }
+
+@overflow(wrap)
+fn mul128(a: u64, b: u64) -> U128 { U128 { lo: a * b, hi: std.u64.mul_hi(a, b) } }
+
+fn fold(a: u64, b: u64) -> u64 {
+    let p = mul128(a, b)
+    p.lo ^ p.hi
+}
+
+@overflow(wrap)
+fn avalanche64(x: u64) -> u64 {
+    let h = (x ^ (x >> 33)) * P64_2
+    h = (h ^ (h >> 29)) * P64_3
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+fn avalanche3(x: u64) -> u64 {
+    let h = (x ^ (x >> 37)) * MX1
+    h ^ (h >> 32)
+}
+
+fn swap32(x: u64) -> u64 { std.u32.swap_bytes(x.to_u32()).to_u64() }
+
+@overflow(wrap)
+fn len_1to3(d: [u8], s: [u8], seed: u64) -> U128 {
+    let n = d.len()
+    let low: u64 = (d[0].to_u64() << 16) | (d[n >> 1].to_u64() << 24) | d[n - 1].to_u64() | (n << 8)
+    let sw = swap32(low)
+    let high = ((sw << 13) | (sw >> 19)) & 0xffff_ffff
+    let flip_lo = (le32(s, 0) ^ le32(s, 4)) + seed
+    let flip_hi = (le32(s, 8) ^ le32(s, 12)) - seed
+    U128 { lo: avalanche64(low ^ flip_lo), hi: avalanche64(high ^ flip_hi) }
+}
+
+@overflow(wrap)
+fn len_4to8(d: [u8], s: [u8], seed0: u64) -> U128 {
+    let n = d.len()
+    let seed = seed0 ^ (swap32(seed0 & 0xffff_ffff) << 32)
+    let input = le32(d, 0) + (le32(d, n - 4) << 32)
+    let keyed = input ^ ((le64(s, 16) ^ le64(s, 24)) + seed)
+    let m = mul128(keyed, P64_1 + (n << 2))
+    let hi = m.hi + (m.lo << 1)
+    let lo = m.lo ^ (hi >> 3)
+    lo = (lo ^ (lo >> 35)) * MX2
+    lo = lo ^ (lo >> 28)
+    U128 { lo, hi: avalanche3(hi) }
+}
+
+@overflow(wrap)
+fn len_9to16(d: [u8], s: [u8], seed: u64) -> U128 {
+    let n = d.len()
+    let flip_lo = (le64(s, 32) ^ le64(s, 40)) - seed
+    let flip_hi = (le64(s, 48) ^ le64(s, 56)) + seed
+    let in_lo = le64(d, 0)
+    let in_hi = le64(d, n - 8)
+    let m = mul128(in_lo ^ in_hi ^ flip_lo, P64_1)
+    let lo = m.lo + ((n - 1) << 54)
+    in_hi = in_hi ^ flip_hi
+    let hi = m.hi + in_hi + (in_hi & 0xffff_ffff) * (P32_2 - 1)
+    lo = lo ^ std.u64.swap_bytes(hi)
+    let h = mul128(lo, P64_2)
+    U128 { lo: avalanche3(h.lo), hi: avalanche3(h.hi + hi * P64_2) }
+}
+
+@overflow(wrap)
+fn mix16(d: [u8], at: u64, s: [u8], sat: u64, seed: u64) -> u64 {
+    fold(le64(d, at) ^ (le64(s, sat) + seed), le64(d, at + 8) ^ (le64(s, sat + 8) - seed))
+}
+
+@overflow(wrap)
+fn mix32(acc: U128, d: [u8], a: u64, b: u64, s: [u8], sat: u64, seed: u64) -> U128 {
+    let lo = (acc.lo + mix16(d, a, s, sat, seed)) ^ (le64(d, b) + le64(d, b + 8))
+    let hi = (acc.hi + mix16(d, b, s, sat + 16, seed)) ^ (le64(d, a) + le64(d, a + 8))
+    U128 { lo, hi }
+}
+
+@overflow(wrap)
+fn mid_finish(acc: U128, n: u64, seed: u64) -> U128 {
+    let lo = acc.lo + acc.hi
+    let hi = acc.lo * P64_1 + acc.hi * P64_4 + (n - seed) * P64_2
+    U128 { lo: avalanche3(lo), hi: 0u64 - avalanche3(hi) }
+}
+
+@overflow(wrap)
+fn len_17to128(d: [u8], s: [u8], seed: u64) -> U128 {
+    let n = d.len()
+    let acc = U128 { lo: n * P64_1, hi: 0 }
+    if n > 32 {
+        if n > 64 {
+            if n > 96 { acc = mix32(acc, d, 48, n - 64, s, 96, seed) }
+            acc = mix32(acc, d, 32, n - 48, s, 64, seed)
+        }
+        acc = mix32(acc, d, 16, n - 32, s, 32, seed)
+    }
+    acc = mix32(acc, d, 0, n - 16, s, 0, seed)
+    mid_finish(acc, n, seed)
+}
+
+@overflow(wrap)
+fn len_129to240(d: [u8], s: [u8], seed: u64) -> U128 {
+    let n = d.len()
+    let acc = U128 { lo: n * P64_1, hi: 0 }
+    let i: u64 = 32
+    while i < 160 {
+        acc = mix32(acc, d, i - 32, i - 16, s, i - 32, seed)
+        i += 32
+    }
+    acc = U128 { lo: avalanche3(acc.lo), hi: avalanche3(acc.hi) }
+    while i <= n {
+        acc = mix32(acc, d, i - 32, i - 16, s, 3 + i - 160, seed)
+        i += 32
+    }
+    acc = mix32(acc, d, n - 16, n - 32, s, 103, 0u64 - seed)
+    mid_finish(acc, n, seed)
+}
+
+@overflow(wrap)
+fn accumulate(mut acc: [u64; 8], d: [u8], at: u64, s: [u8], sat: u64) {
+    for i in 0..8u64 {
+        let v = le64(d, at + 8 * i)
+        let k = v ^ le64(s, sat + 8 * i)
+        acc[i ^ 1] += v
+        acc[i] += (k & 0xffff_ffff) * (k >> 32)
+    }
+}
+
+@overflow(wrap)
+fn merge(acc: [u64; 8], s: [u8], sat: u64, start: u64) -> u64 {
+    let r = start
+    for i in 0..4u64 {
+        r += fold(acc[2 * i] ^ le64(s, sat + 16 * i), acc[2 * i + 1] ^ le64(s, sat + 16 * i + 8))
+    }
+    avalanche3(r)
+}
+
+@overflow(wrap)
+fn len_long(d: [u8], base: [u8], seed: u64) -> U128 {
+    let s: [u8; 192] = [0; 192]
+    for i in 0..12u64 {
+        let lo = le64(base, 16 * i) + seed
+        let hi = le64(base, 16 * i + 8) - seed
+        for j in 0..8u64 {
+            s[16 * i + j] = (lo >> (8 * j)).to_u8()
+            s[16 * i + 8 + j] = (hi >> (8 * j)).to_u8()
+        }
+    }
+    let n = d.len()
+    let acc: [u64; 8] = [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1]
+    let blocks = (n - 1) / 1024
+    for b in 0..blocks {
+        for k in 0..16u64 { accumulate(mut acc, d, b * 1024 + k * 64, s, k * 8) }
+        for i in 0..8u64 {
+            let a = acc[i] ^ (acc[i] >> 47)
+            acc[i] = (a ^ le64(s, 128 + 8 * i)) * P32_1
+        }
+    }
+    let stripes = ((n - 1) - 1024 * blocks) / 64
+    for k in 0..stripes { accumulate(mut acc, d, blocks * 1024 + k * 64, s, k * 8) }
+    accumulate(mut acc, d, n - 64, s, 121)
+    U128 { lo: merge(acc, s, 11, n * P64_1), hi: merge(acc, s, 117, (n * P64_2) ^ 0xffff_ffff_ffff_ffff) }
+}
+
+pub fn xxh3_128(d: [u8], s: [u8], seed: u64) -> U128 {
+    let n = d.len()
+    if n > 240 { return len_long(d, s, seed) }
+    if n > 128 { return len_129to240(d, s, seed) }
+    if n > 16 { return len_17to128(d, s, seed) }
+    if n > 8 { return len_9to16(d, s, seed) }
+    if n >= 4 { return len_4to8(d, s, seed) }
+    if n > 0 { return len_1to3(d, s, seed) }
+    U128 { lo: avalanche64(seed ^ le64(s, 64) ^ le64(s, 72)), hi: avalanche64(seed ^ le64(s, 80) ^ le64(s, 88)) }
+}
+
+const RC: [u64; 24] = [
+    0x1, 0x8082, 0x800000000000808a, 0x8000000080008000, 0x808b, 0x80000001, 0x8000000080008081, 0x8000000000008009,
+    0x8a, 0x88, 0x80008009, 0x8000000a, 0x8000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x800a, 0x800000008000000a, 0x8000000080008081, 0x8000000000008080,
+    0x80000001, 0x8000000080008008,
+]
+
+const ROT: [u64; 25] = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14]
+
+fn permute(mut a: [u64; 25]) {
+    for round in 0..24u64 {
+        let c: [u64; 5] = [0; 5]
+        for x in 0..5u64 { c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] }
+        for x in 0..5u64 {
+            let d = c[(x + 4) % 5] ^ std.u64.rotate_left(c[(x + 1) % 5], 1)
+            for y in 0..5u64 { a[x + 5 * y] = a[x + 5 * y] ^ d }
+        }
+        let b: [u64; 25] = [0; 25]
+        for x in 0..5u64 {
+            for y in 0..5u64 { b[y + 5 * ((2 * x + 3 * y) % 5)] = std.u64.rotate_left(a[x + 5 * y], ROT[x + 5 * y]) }
+        }
+        for x in 0..5u64 {
+            for y in 0..5u64 {
+                a[x + 5 * y] = b[x + 5 * y] ^ ((b[(x + 1) % 5 + 5 * y] ^ 0xffff_ffff_ffff_ffff) & b[(x + 2) % 5 + 5 * y])
+            }
+        }
+        a[0] = a[0] ^ RC[round]
+    }
+}
+
+pub fn keccak256(d: [u8]) -> [u8; 32] {
+    let a: [u64; 25] = [0; 25]
+    let n = d.len()
+    let padded = (n / 136 + 1) * 136
+    for i in 0..padded {
+        let byte: u8 = if i < n { d[i] } else if i == n { 0x01 } else { 0 }
+        if i == padded - 1 { byte = byte | 0x80 }
+        let at = i % 136
+        a[at / 8] = a[at / 8] ^ (byte.to_u64() << (8 * (at % 8)))
+        if at == 135 { permute(mut a) }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = (a[i / 8] >> (8 * (i % 8))).to_u8() }
+    out
+}
